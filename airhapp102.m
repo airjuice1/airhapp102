@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import "SystemProxy.h"
 #include <arpa/inet.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -7,6 +8,8 @@
 
 static NSString *const ProxyURL = @"http://127.0.0.1:17890";
 static NSString *const CheckURL = @"https://example.com/";
+static NSString *const PreferredBrowser = @"PreferredBrowser";
+static NSString *const SafariIdentifier = @"com.apple.Safari";
 static const int ProxyPort = 17890;
 
 static BOOL matches(NSString *value, NSString *pattern) {
@@ -130,6 +133,27 @@ static BOOL proxyIsListening(void) {
     return listening;
 }
 
+static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
+    if (!location) return nil;
+    NSBundle *bundle = [NSBundle bundleWithURL:location];
+    if (![bundle.bundleIdentifier isEqualToString:identifier] ||
+        ![bundle.executableArchitectures containsObject:@(NSBundleExecutableArchitectureX86_64)] ||
+        ![NSFileManager.defaultManager isExecutableFileAtPath:bundle.executablePath]) return nil;
+
+    NSDictionary *byArchitecture = [bundle objectForInfoDictionaryKey:@"LSMinimumSystemVersionByArchitecture"];
+    NSString *minimum = byArchitecture[@"x86_64"] ?: [bundle objectForInfoDictionaryKey:@"LSMinimumSystemVersion"];
+    if (minimum.length) {
+        NSArray<NSString *> *parts = [minimum componentsSeparatedByString:@"."];
+        NSOperatingSystemVersion required = {
+            parts[0].integerValue,
+            parts.count > 1 ? parts[1].integerValue : 0,
+            parts.count > 2 ? parts[2].integerValue : 0,
+        };
+        if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:required]) return nil;
+    }
+    return bundle;
+}
+
 @interface Client : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSTextField *name;
@@ -137,6 +161,11 @@ static BOOL proxyIsListening(void) {
 @property (strong) NSButton *add;
 @property (strong) NSButton *connect;
 @property (strong) NSButton *browser;
+@property (strong) NSPopUpButton *browserChoice;
+@property (strong) NSButton *systemProxyCheck;
+@property (strong) SystemProxy *systemProxy;
+@property BOOL connectionReady;
+@property BOOL systemProxyBusy;
 @property (strong) NSURL *directory;
 @property (strong) NSURL *savedLink;
 @property (strong) NSDictionary *profile;
@@ -151,10 +180,11 @@ static BOOL proxyIsListening(void) {
     self.directory = [[files URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject
                       URLByAppendingPathComponent:@"Mojave Proxy" isDirectory:YES];
     self.savedLink = [self.directory URLByAppendingPathComponent:@"connection.txt"];
+    self.systemProxy = [[SystemProxy alloc] initWithDirectory:self.directory port:ProxyPort];
     NSString *saved = [NSString stringWithContentsOfURL:self.savedLink encoding:NSUTF8StringEncoding error:NULL];
     if (saved) self.profile = profileFromLink(saved, NULL);
 
-    NSRect bounds = NSMakeRect(0, 0, 520, 151);
+    NSRect bounds = NSMakeRect(0, 0, 520, 221);
     self.window = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -165,18 +195,31 @@ static BOOL proxyIsListening(void) {
     self.name = [NSTextField labelWithString:self.profile[@"label"] ?: @"Добавьте подключение"];
     self.name.font = [NSFont boldSystemFontOfSize:19];
     self.name.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.name.frame = NSMakeRect(22, 104, 476, 26);
+    self.name.frame = NSMakeRect(22, 174, 476, 26);
     [self.window.contentView addSubview:self.name];
     self.status = [NSTextField wrappingLabelWithString:saved && !self.profile ?
         @"Не удалось прочитать сохранённую ссылку. Добавьте её заново." : @"Отключено."];
-    self.status.frame = NSMakeRect(22, 59, 476, 40);
+    self.status.frame = NSMakeRect(22, 129, 476, 40);
     [self.window.contentView addSubview:self.status];
 
     self.add = [self button:self.profile ? @"Заменить ссылку" : @"Добавить" action:@selector(addProfile:) x:18 width:151];
     self.connect = [self button:@"Подключить" action:@selector(toggle:) x:174 width:148];
     self.browser = [self button:@"Открыть браузер" action:@selector(openBrowser:) x:328 width:174];
     self.connect.enabled = self.profile != nil;
-    self.browser.enabled = NO;
+    NSTextField *browserLabel = [NSTextField labelWithString:@"Браузер"];
+    browserLabel.frame = NSMakeRect(22, 95, 76, 22);
+    [self.window.contentView addSubview:browserLabel];
+    self.browserChoice = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(98, 92, 400, 28) pullsDown:NO];
+    self.browserChoice.target = self;
+    self.browserChoice.action = @selector(browserChosen:);
+    self.browserChoice.autoenablesItems = NO;
+    [self.window.contentView addSubview:self.browserChoice];
+    self.systemProxyCheck = [NSButton checkboxWithTitle:@"Системный прокси macOS"
+                                                 target:self action:@selector(toggleSystemProxy:)];
+    self.systemProxyCheck.frame = NSMakeRect(20, 59, 478, 24);
+    self.systemProxyCheck.toolTip = @"Для Safari. Используется также другими приложениями с настройками прокси macOS.";
+    [self.window.contentView addSubview:self.systemProxyCheck];
+    [self refreshBrowsers];
 
     NSMenu *menu = [[NSMenu alloc] init];
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
@@ -194,6 +237,112 @@ static BOOL proxyIsListening(void) {
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.systemProxy.hasBackup) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self restoreSystemProxy]; });
+    }
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (self.browserChoice) [self refreshBrowsers];
+}
+
+- (void)refreshBrowsers {
+    NSArray *supported = @[
+        @[@"com.google.Chrome", @"Google Chrome", @[@"Google Chrome.app"]],
+        @[@"org.chromium.Chromium", @"Chromium", @[@"Chromium.app"]],
+        @[@"org.mozilla.firefox", @"Firefox", @[@"Firefox.app", @"Firefox ESR.app"]],
+        @[SafariIdentifier, @"Safari", @[@"Safari.app"]],
+    ];
+    NSArray<NSURL *> *directories = [NSFileManager.defaultManager URLsForDirectory:NSApplicationDirectory
+                                                                        inDomains:NSLocalDomainMask | NSUserDomainMask];
+    NSString *preferred = [NSUserDefaults.standardUserDefaults stringForKey:PreferredBrowser];
+    NSMenuItem *selected = nil;
+    [self.browserChoice removeAllItems];
+    for (NSArray *entry in supported) {
+        NSString *identifier = entry[0];
+        NSBundle *bundle = nil;
+        for (NSURL *directory in directories) {
+            for (NSString *filename in entry[2]) {
+                bundle = compatibleBrowser([directory URLByAppendingPathComponent:filename], identifier);
+                if (bundle) break;
+            }
+            if (bundle) break;
+        }
+        if (!bundle) {
+            NSURL *registered = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
+            bundle = compatibleBrowser(registered, identifier);
+        }
+        if (!bundle) continue;
+        NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *title = version.length ? [NSString stringWithFormat:@"%@ %@", entry[1], version] : entry[1];
+        [self.browserChoice addItemWithTitle:title];
+        NSMenuItem *item = self.browserChoice.lastItem;
+        item.representedObject = @{@"bundle": bundle, @"name": entry[1]};
+        if ([identifier isEqualToString:preferred] || (!preferred && !selected)) selected = item;
+    }
+    BOOL hasBrowsers = self.browserChoice.numberOfItems > 0;
+    if (!selected) {
+        NSString *placeholder = hasBrowsers ? @"Выберите браузер" : @"Совместимый браузер не найден";
+        [self.browserChoice insertItemWithTitle:placeholder atIndex:0];
+        selected = [self.browserChoice itemAtIndex:0];
+        selected.enabled = NO;
+    }
+    [self.browserChoice selectItem:selected];
+    self.browserChoice.enabled = hasBrowsers;
+    [self updateProxyControls];
+}
+
+- (void)browserChosen:(id)sender {
+    NSBundle *bundle = self.browserChoice.selectedItem.representedObject[@"bundle"];
+    if (bundle) [NSUserDefaults.standardUserDefaults setObject:bundle.bundleIdentifier forKey:PreferredBrowser];
+    [self updateProxyControls];
+}
+
+- (void)updateProxyControls {
+    BOOL hasBackup = self.systemProxy.hasBackup;
+    self.systemProxyCheck.state = hasBackup ? NSControlStateValueOn : NSControlStateValueOff;
+    self.systemProxyCheck.enabled = !self.systemProxyBusy && (self.connectionReady || hasBackup);
+    NSBundle *bundle = self.browserChoice.selectedItem.representedObject[@"bundle"];
+    BOOL safari = [bundle.bundleIdentifier isEqualToString:SafariIdentifier];
+    self.browser.enabled = self.connectionReady && bundle && !self.systemProxyBusy && (!safari || hasBackup);
+}
+
+- (BOOL)restoreSystemProxy {
+    if (!self.systemProxy.hasBackup) return YES;
+    self.systemProxyBusy = YES;
+    [self updateProxyControls];
+    NSString *reason = nil;
+    BOOL restored = [self.systemProxy restore:&reason];
+    self.systemProxyBusy = NO;
+    [self updateProxyControls];
+    if (!restored) [self alert:reason];
+    return restored;
+}
+
+- (void)toggleSystemProxy:(id)sender {
+    if (self.systemProxyBusy) return;
+    if (self.systemProxy.hasBackup) {
+        BOOL restored = [self restoreSystemProxy];
+        if (self.core && !self.core.isRunning) [self finishStoppedConnection:@"Xray завершился." restored:restored];
+        return;
+    }
+    if (!self.connectionReady) {
+        [self updateProxyControls];
+        return;
+    }
+    self.systemProxyBusy = YES;
+    [self updateProxyControls];
+    NSString *reason = nil;
+    BOOL enabled = [self.systemProxy enable:&reason];
+    self.systemProxyBusy = NO;
+    if (!enabled) {
+        BOOL restored = [self restoreSystemProxy];
+        if (self.core && !self.core.isRunning) [self finishStoppedConnection:@"Xray завершился." restored:restored];
+        [self alert:reason];
+    } else if (!self.core.isRunning) {
+        [self stop:@"Xray завершился. Подключитесь снова."];
+    }
+    [self updateProxyControls];
 }
 
 - (NSButton *)button:(NSString *)title action:(SEL)action x:(CGFloat)x width:(CGFloat)width {
@@ -255,6 +404,7 @@ static BOOL proxyIsListening(void) {
 }
 
 - (void)toggle:(id)sender {
+    if (self.systemProxyBusy) return;
     if (self.core) {
         [self stop:@"Отключено."];
         return;
@@ -339,7 +489,8 @@ static BOOL proxyIsListening(void) {
             client.probe = nil;
             if (ended.terminationStatus == 0 && [code isEqualToString:@"200"] && task.isRunning) {
                 client.status.stringValue = @"Подключено · 127.0.0.1:17890";
-                client.browser.enabled = YES;
+                client.connectionReady = YES;
+                [client updateProxyControls];
             } else {
                 [client stop:@"HTTPS через сервер недоступен. Проверьте ссылку и сеть."];
             }
@@ -349,71 +500,100 @@ static BOOL proxyIsListening(void) {
     if (![curl launchAndReturnError:NULL]) [self stop:@"Не удалось запустить проверку HTTPS."];
 }
 
-- (void)stop:(NSString *)status {
+- (BOOL)stop:(NSString *)status {
+    if (self.systemProxyBusy) {
+        // Authorization can run a nested event loop while Xray exits.
+        if (!self.core.isRunning) self.connectionReady = NO;
+        return NO;
+    }
+    BOOL restored = [self restoreSystemProxy];
+    if (!restored && self.core.isRunning) return NO;
+    [self finishStoppedConnection:status restored:restored];
+    return restored;
+}
+
+- (void)finishStoppedConnection:(NSString *)status restored:(BOOL)restored {
     NSTask *probe = self.probe;
     NSTask *core = self.core;
     self.probe = nil;
     self.core = nil;
+    self.connectionReady = NO;
     if (probe.isRunning) [probe terminate];
     if (core.isRunning) [core terminate];
     self.add.enabled = YES;
     self.connect.title = @"Подключить";
-    self.browser.enabled = NO;
-    self.status.stringValue = status;
+    [self updateProxyControls];
+    self.status.stringValue = restored ? status :
+        @"Xray остановлен. Снимите галочку, чтобы повторить восстановление прокси.";
 }
 
 - (void)openBrowser:(id)sender {
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSArray<NSString *> *browsers = @[@"Google Chrome", @"Chromium", @"Firefox"];
-    for (NSURL *applications in [files URLsForDirectory:NSApplicationDirectory inDomains:NSLocalDomainMask | NSUserDomainMask]) {
-        for (NSString *name in browsers) {
-            BOOL firefox = [name isEqualToString:@"Firefox"];
-            NSURL *bundle = [applications URLByAppendingPathComponent:[name stringByAppendingString:@".app"]];
-            NSURL *executable = [[bundle URLByAppendingPathComponent:@"Contents/MacOS"] URLByAppendingPathComponent:firefox ? @"firefox" : name];
-            if (![files isExecutableFileAtPath:executable.path]) continue;
-            NSURL *profile = [self.directory URLByAppendingPathComponent:[@"Browser-" stringByAppendingString:firefox ? @"firefox" : name]];
-            if (![files createDirectoryAtURL:profile withIntermediateDirectories:YES
-                                  attributes:@{NSFilePosixPermissions: @0700} error:NULL]) {
-                [self alert:@"Не удалось создать профиль браузера."];
-                return;
-            }
-            NSArray *arguments;
-            if (firefox) {
-                NSString *prefs = @"user_pref(\"network.proxy.type\", 1);\n"
-                    "user_pref(\"network.proxy.http\", \"127.0.0.1\");\n"
-                    "user_pref(\"network.proxy.http_port\", 17890);\n"
-                    "user_pref(\"network.proxy.ssl\", \"127.0.0.1\");\n"
-                    "user_pref(\"network.proxy.ssl_port\", 17890);\n"
-                    "user_pref(\"network.proxy.no_proxies_on\", \"\");\n"
-                    "user_pref(\"network.http.http3.enable\", false);\n";
-                if (![prefs writeToURL:[profile URLByAppendingPathComponent:@"user.js"] atomically:YES
-                             encoding:NSUTF8StringEncoding error:NULL]) {
-                    [self alert:@"Не удалось настроить прокси Firefox."];
-                    return;
-                }
-                arguments = @[@"-no-remote", @"-profile", profile.path, CheckURL];
-            } else {
-                arguments = @[[@"--user-data-dir=" stringByAppendingString:profile.path],
-                    [@"--proxy-server=" stringByAppendingString:ProxyURL], @"--disable-quic", @"--no-first-run", CheckURL];
-            }
-            NSTask *browser = [[NSTask alloc] init];
-            browser.executableURL = executable;
-            browser.arguments = arguments;
-            browser.standardOutput = NSFileHandle.fileHandleWithNullDevice;
-            browser.standardError = NSFileHandle.fileHandleWithNullDevice;
-            if (![browser launchAndReturnError:NULL]) [self alert:@"Не удалось запустить браузер."];
+    NSDictionary *selection = self.browserChoice.selectedItem.representedObject;
+    NSBundle *bundle = selection[@"bundle"];
+    if (!bundle || !self.connectionReady) return;
+    if ([bundle.bundleIdentifier isEqualToString:SafariIdentifier]) {
+        if (!self.systemProxy.isEffective) {
+            [self alert:@"Системный прокси сейчас не активен в macOS. Если сеть сменилась, снимите галочку и включите её снова."];
             return;
         }
+        if (![NSWorkspace.sharedWorkspace openURLs:@[[NSURL URLWithString:CheckURL]]
+                          withApplicationAtURL:bundle.bundleURL options:NSWorkspaceLaunchDefault
+                          configuration:@{} error:NULL]) {
+            [self alert:@"Не удалось запустить Safari."];
+        }
+        return;
     }
-    [self alert:@"Установите Chrome, Chromium или Firefox, либо укажите в браузере HTTP-прокси 127.0.0.1:17890."];
+    NSURL *executable = bundle.executableURL;
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:executable.path]) {
+        [self refreshBrowsers];
+        [self alert:@"Выбранный браузер больше недоступен. Выберите другой браузер."];
+        return;
+    }
+    NSString *name = selection[@"name"];
+    BOOL firefox = [bundle.bundleIdentifier isEqualToString:@"org.mozilla.firefox"];
+    NSURL *profile = [self.directory URLByAppendingPathComponent:[@"Browser-" stringByAppendingString:firefox ? @"firefox" : name]];
+    if (![NSFileManager.defaultManager createDirectoryAtURL:profile withIntermediateDirectories:YES
+                                                attributes:@{NSFilePosixPermissions: @0700} error:NULL]) {
+        [self alert:@"Не удалось создать профиль браузера."];
+        return;
+    }
+    NSArray *arguments;
+    if (firefox) {
+        NSString *prefs = @"user_pref(\"network.proxy.type\", 1);\n"
+            "user_pref(\"network.proxy.http\", \"127.0.0.1\");\n"
+            "user_pref(\"network.proxy.http_port\", 17890);\n"
+            "user_pref(\"network.proxy.ssl\", \"127.0.0.1\");\n"
+            "user_pref(\"network.proxy.ssl_port\", 17890);\n"
+            "user_pref(\"network.proxy.no_proxies_on\", \"\");\n"
+            "user_pref(\"network.http.http3.enable\", false);\n";
+        if (![prefs writeToURL:[profile URLByAppendingPathComponent:@"user.js"] atomically:YES
+                     encoding:NSUTF8StringEncoding error:NULL]) {
+            [self alert:@"Не удалось настроить прокси Firefox."];
+            return;
+        }
+        arguments = @[@"-no-remote", @"-profile", profile.path, CheckURL];
+    } else {
+        arguments = @[[@"--user-data-dir=" stringByAppendingString:profile.path],
+            [@"--proxy-server=" stringByAppendingString:ProxyURL], @"--disable-quic", @"--no-first-run", CheckURL];
+    }
+    NSTask *browser = [[NSTask alloc] init];
+    browser.executableURL = executable;
+    browser.arguments = arguments;
+    browser.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    browser.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![browser launchAndReturnError:NULL]) [self alert:@"Не удалось запустить браузер."];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     return YES;
 }
 
-- (void)applicationWillTerminate:(NSNotification *)notification {
-    [self stop:@"Отключено."];
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    return [self stop:@"Отключено."];
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    return [self stop:@"Отключено."] ? NSTerminateNow : NSTerminateCancel;
 }
 
 @end

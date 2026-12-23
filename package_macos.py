@@ -67,7 +67,7 @@ def main():
 
     with ZipFile(args.output, "w") as archive:
         write_file(archive, "README.md", (ROOT / "README.md").read_bytes())
-        plist = {**PLIST, "CFBundleShortVersionString": "0.2", "CFBundleVersion": "2"} if args.native else PLIST
+        plist = {**PLIST, "CFBundleShortVersionString": "1.2.0", "CFBundleVersion": "4"} if args.native else PLIST
         write_file(archive, f"{BUNDLE}/Info.plist", plistlib.dumps(plist))
         write_file(archive, f"{BUNDLE}/MacOS/{PLIST['CFBundleExecutable']}", launcher, executable=True)
         if not args.native:

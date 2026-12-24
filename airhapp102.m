@@ -29,51 +29,10 @@ static NSDictionary *invalid(NSString **reason, NSString *message) {
     return nil;
 }
 
-static NSDictionary *profileFromLink(NSString *input, NSString **reason) {
-    NSString *link = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([link hasPrefix:@"vless\\://"]) {
-        link = [@"vless://" stringByAppendingString:[link substringFromIndex:9]];
+static NSDictionary *xhttpSettings(NSDictionary<NSString *, NSString *> *query, NSString **reason) {
+    if (query[@"headerType"].length && ![query[@"headerType"] isEqualToString:@"none"]) {
+        return invalid(reason, @"VLESS · XHTTP · REALITY не использует TCP headerType.");
     }
-    if (link.length > 16384 || [link rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
-        return invalid(reason, @"Вставьте одну VLESS-ссылку целиком.");
-    }
-    NSURLComponents *url = [NSURLComponents componentsWithString:link];
-    NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:url.user ?: @""];
-    if (![url.scheme isEqualToString:@"vless"] || !url.host.length || !identifier ||
-        url.port.integerValue < 1 || url.port.integerValue > 65535 || url.password || url.path.length) {
-        return invalid(reason, @"Проверьте адрес, порт и UUID в VLESS-ссылке.");
-    }
-    NSSet *supported = [NSSet setWithArray:@[@"type", @"security", @"encryption", @"extra", @"flow",
-        @"fp", @"host", @"mode", @"path", @"pbk", @"pqv", @"sid", @"sni", @"spx",
-        @"support-x25519mlkem768", @"x_padding_bytes"]];
-    NSMutableDictionary<NSString *, NSString *> *query = [NSMutableDictionary dictionary];
-    for (NSURLQueryItem *item in url.queryItems) {
-        if (![supported containsObject:item.name] || query[item.name] || !item.value) {
-            return invalid(reason, @"В ссылке есть повторяющийся или неподдерживаемый параметр.");
-        }
-        query[item.name] = item.value;
-    }
-    if (![query[@"type"] isEqualToString:@"xhttp"] || ![query[@"security"] isEqualToString:@"reality"] ||
-        ![(query[@"encryption"] ?: @"none") isEqualToString:@"none"] || query[@"flow"].length) {
-        return invalid(reason, @"Поддерживается VLESS + XHTTP + REALITY с encryption=none.");
-    }
-    NSString *fingerprint = query[@"fp"] ?: @"chrome";
-    if (![@[@"chrome", @"firefox", @"safari"] containsObject:fingerprint] ||
-        ![(query[@"support-x25519mlkem768"] ?: @"true") isEqualToString:@"true"]) {
-        return invalid(reason, @"Для REALITY нужен профиль Chrome, Firefox или Safari с ML-KEM.");
-    }
-    NSString *shortID = query[@"sid"] ?: @"";
-    if (!validKey(query[@"pbk"], 32) || !matches(shortID, @"^(?:[0-9a-fA-F]{2}){0,8}$")) {
-        return invalid(reason, @"Проверьте ключ и короткий идентификатор REALITY.");
-    }
-    NSMutableDictionary *reality = [@{@"fingerprint": fingerprint, @"serverName": query[@"sni"].length ? query[@"sni"] : url.host,
-        @"password": query[@"pbk"], @"shortId": shortID} mutableCopy];
-    if (query[@"pqv"].length) {
-        if (!validKey(query[@"pqv"], 1952)) return invalid(reason, @"Проверьте ключ ML-DSA-65.");
-        reality[@"mldsa65Verify"] = query[@"pqv"];
-    }
-    if (query[@"spx"].length) reality[@"spiderX"] = query[@"spx"];
-
     NSDictionary *extra = @{};
     if (query[@"extra"].length) {
         id parsed = [NSJSONSerialization JSONObjectWithData:[query[@"extra"] dataUsingEncoding:NSUTF8StringEncoding]
@@ -106,6 +65,87 @@ static NSDictionary *profileFromLink(NSString *input, NSString **reason) {
         }
         xhttp[@"xPaddingBytes"] = padding;
     }
+    return xhttp;
+}
+
+static NSDictionary *tcpSettings(NSDictionary<NSString *, NSString *> *query, NSString *header, NSString **reason) {
+    if (query[@"mode"].length || query[@"extra"].length || query[@"x_padding_bytes"].length) {
+        return invalid(reason, @"В ссылке TCP указаны параметры XHTTP.");
+    }
+    if ([header isEqualToString:@"none"]) {
+        if (query[@"host"].length || (query[@"path"].length && ![query[@"path"] isEqualToString:@"/"])) {
+            return invalid(reason, @"Для параметров HTTP в TCP требуется headerType=http.");
+        }
+        return @{};
+    }
+    if (![header isEqualToString:@"http"]) {
+        return invalid(reason, @"Для TCP поддерживаются headerType=none и headerType=http.");
+    }
+    NSString *path = query[@"path"].length ? query[@"path"] : @"/";
+    NSMutableDictionary *request = [@{@"path": @[path]} mutableCopy];
+    if (query[@"host"].length) request[@"headers"] = @{@"Host": [query[@"host"] componentsSeparatedByString:@","]};
+    return @{@"header": @{@"type": @"http", @"request": request}};
+}
+
+static NSDictionary *profileFromLink(NSString *input, NSString **reason) {
+    NSString *link = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (link.length > 16384) return invalid(reason, @"Вставьте одну VLESS-ссылку целиком.");
+    NSRange filename = [link rangeOfString:@"\\A[0-9]+\\.txt\\s*(?=vless\\\\?://)" options:NSRegularExpressionSearch];
+    if (filename.location != NSNotFound) link = [link substringFromIndex:NSMaxRange(filename)];
+    if ([link hasPrefix:@"vless\\://"]) {
+        link = [@"vless://" stringByAppendingString:[link substringFromIndex:9]];
+    }
+    if ([link rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
+        return invalid(reason, @"Вставьте одну VLESS-ссылку целиком.");
+    }
+    NSURLComponents *url = [NSURLComponents componentsWithString:link];
+    NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:url.user ?: @""];
+    if (![url.scheme isEqualToString:@"vless"] || !url.host.length || !identifier ||
+        url.port.integerValue < 1 || url.port.integerValue > 65535 || url.password || url.path.length) {
+        return invalid(reason, @"Проверьте адрес, порт и UUID в VLESS-ссылке.");
+    }
+    NSSet *supported = [NSSet setWithArray:@[@"type", @"security", @"encryption", @"extra", @"flow", @"headerType",
+        @"fp", @"host", @"mode", @"path", @"pbk", @"pqv", @"sid", @"sni", @"spx",
+        @"support-x25519mlkem768", @"x_padding_bytes"]];
+    NSMutableDictionary<NSString *, NSString *> *query = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in url.queryItems) {
+        if (![supported containsObject:item.name] || query[item.name] || !item.value) {
+            return invalid(reason, @"В ссылке есть повторяющийся или неподдерживаемый параметр.");
+        }
+        query[item.name] = item.value;
+    }
+    NSString *type = query[@"type"] ?: @"tcp";
+    BOOL xhttp = [type isEqualToString:@"xhttp"];
+    if ((!xhttp && ![@[@"tcp", @"raw"] containsObject:type]) || ![query[@"security"] isEqualToString:@"reality"]) {
+        return invalid(reason, @"Поддерживаются VLESS + XHTTP + REALITY и VLESS + TCP + REALITY.");
+    }
+    NSString *encryption = query[@"encryption"] ?: @"none";
+    if (query[@"flow"].length || (![encryption isEqualToString:@"none"] &&
+        !matches(encryption, @"\\Amlkem768x25519plus\\.(native|xorpub|random)\\.(0rtt|1rtt)\\.[A-Za-z0-9_.-]+\\z"))) {
+        return invalid(reason, @"Этот вариант шифрования или flow VLESS не поддерживается.");
+    }
+    NSString *fingerprint = query[@"fp"] ?: @"chrome";
+    if (![@[@"chrome", @"firefox", @"safari"] containsObject:fingerprint] ||
+        ![(query[@"support-x25519mlkem768"] ?: @"true") isEqualToString:@"true"]) {
+        return invalid(reason, @"Для REALITY нужен профиль Chrome, Firefox или Safari с ML-KEM.");
+    }
+    NSString *shortID = query[@"sid"] ?: @"";
+    if (!validKey(query[@"pbk"], 32) || !matches(shortID, @"^(?:[0-9a-fA-F]{2}){0,8}$")) {
+        return invalid(reason, @"Проверьте ключ и короткий идентификатор REALITY.");
+    }
+    NSMutableDictionary *reality = [@{@"fingerprint": fingerprint, @"serverName": query[@"sni"].length ? query[@"sni"] : url.host,
+        @"password": query[@"pbk"], @"shortId": shortID} mutableCopy];
+    if (query[@"pqv"].length) {
+        if (!validKey(query[@"pqv"], 1952)) return invalid(reason, @"Проверьте ключ ML-DSA-65.");
+        reality[@"mldsa65Verify"] = query[@"pqv"];
+    }
+    if (query[@"spx"].length) reality[@"spiderX"] = query[@"spx"];
+
+    NSString *header = query[@"headerType"].length ? query[@"headerType"] : @"none";
+    NSDictionary *transport = xhttp ? xhttpSettings(query, reason) : tcpSettings(query, header, reason);
+    if (!transport) return nil;
+    NSString *transportName = xhttp ? @"XHTTP" : ([header isEqualToString:@"http"] ? @"TCP с HTTP-заголовком" : @"TCP");
+    NSString *protocol = [NSString stringWithFormat:@"VLESS · %@ · REALITY", transportName];
 
     NSDictionary *config = @{
         @"log": @{@"loglevel": @"warning"},
@@ -113,14 +153,14 @@ static NSDictionary *profileFromLink(NSString *input, NSString **reason) {
         @"outbounds": @[@{
             @"protocol": @"vless",
             @"settings": @{@"address": url.host, @"port": url.port, @"id": identifier.UUIDString.lowercaseString,
-                           @"encryption": @"none"},
-            @"streamSettings": @{@"network": @"xhttp", @"security": @"reality",
-                                 @"xhttpSettings": xhttp, @"realitySettings": reality}
+                           @"encryption": encryption},
+            @"streamSettings": @{@"network": xhttp ? @"xhttp" : @"raw", @"security": @"reality",
+                                 (xhttp ? @"xhttpSettings" : @"rawSettings"): transport, @"realitySettings": reality}
         }]
     };
     NSString *label = [url.fragment stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!label.length) label = [NSString stringWithFormat:@"%@:%@", url.host, url.port];
-    return @{@"link": link, @"label": label, @"config": config};
+    return @{@"link": link, @"label": label, @"protocol": protocol, @"config": config};
 }
 
 static BOOL proxyIsListening(void) {
@@ -157,6 +197,7 @@ static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
 @interface Client : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSTextField *name;
+@property (strong) NSTextField *profileProtocol;
 @property (strong) NSTextField *status;
 @property (strong) NSButton *add;
 @property (strong) NSButton *connect;
@@ -184,7 +225,7 @@ static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
     NSString *saved = [NSString stringWithContentsOfURL:self.savedLink encoding:NSUTF8StringEncoding error:NULL];
     if (saved) self.profile = profileFromLink(saved, NULL);
 
-    NSRect bounds = NSMakeRect(0, 0, 520, 221);
+    NSRect bounds = NSMakeRect(0, 0, 520, 246);
     self.window = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -195,8 +236,12 @@ static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
     self.name = [NSTextField labelWithString:self.profile[@"label"] ?: @"Добавьте подключение"];
     self.name.font = [NSFont boldSystemFontOfSize:19];
     self.name.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.name.frame = NSMakeRect(22, 174, 476, 26);
+    self.name.frame = NSMakeRect(22, 199, 476, 26);
     [self.window.contentView addSubview:self.name];
+    self.profileProtocol = [NSTextField labelWithString:self.profile[@"protocol"] ?: @""];
+    self.profileProtocol.textColor = NSColor.secondaryLabelColor;
+    self.profileProtocol.frame = NSMakeRect(22, 174, 476, 21);
+    [self.window.contentView addSubview:self.profileProtocol];
     self.status = [NSTextField wrappingLabelWithString:saved && !self.profile ?
         @"Не удалось прочитать сохранённую ссылку. Добавьте её заново." : @"Отключено."];
     self.status.frame = NSMakeRect(22, 129, 476, 40);
@@ -362,13 +407,27 @@ static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"Добавить VLESS-подключение";
     alert.informativeText = @"Скопируйте ссылку целиком и нажмите «Импортировать из буфера».";
-    NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 390, 24)];
-    alert.accessoryView = field;
+    NSView *input = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 390, 52)];
+    NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 25, 390, 24)];
+    NSTextField *preview = [NSTextField labelWithString:@""];
+    preview.textColor = NSColor.secondaryLabelColor;
+    preview.frame = NSMakeRect(0, 0, 390, 20);
+    [input addSubview:field];
+    [input addSubview:preview];
+    alert.accessoryView = input;
     [alert addButtonWithTitle:@"Импортировать из буфера"];
     [alert addButtonWithTitle:@"Сохранить введённую"];
     [alert addButtonWithTitle:@"Отмена"];
     alert.window.initialFirstResponder = field;
+    NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+    id observer = [notifications addObserverForName:NSControlTextDidChangeNotification object:field
+                                              queue:nil usingBlock:^(NSNotification *note) {
+        NSString *edited = field.currentEditor.string ?: field.stringValue;
+        NSDictionary *profile = profileFromLink(edited, NULL);
+        preview.stringValue = profile[@"protocol"] ?: @"";
+    }];
     NSModalResponse response = [alert runModal];
+    [notifications removeObserver:observer];
     NSString *link;
     if (response == NSAlertFirstButtonReturn) {
         link = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
@@ -398,6 +457,7 @@ static NSBundle *compatibleBrowser(NSURL *location, NSString *identifier) {
     chmod(self.savedLink.fileSystemRepresentation, 0600);
     self.profile = profile;
     self.name.stringValue = profile[@"label"];
+    self.profileProtocol.stringValue = profile[@"protocol"];
     self.add.title = @"Заменить ссылку";
     self.connect.enabled = YES;
     self.status.stringValue = @"Отключено.";

@@ -11,7 +11,7 @@ from uuid import UUID
 LOCAL_HOST = "127.0.0.1"
 LOCAL_PORT = 17890
 SUPPORTED_PARAMETERS = {
-    "encryption", "extra", "flow", "fp", "host", "mode", "path", "pbk",
+    "encryption", "extra", "flow", "fp", "headerType", "host", "mode", "path", "pbk",
     "pqv", "security", "sid", "sni", "spx", "support-x25519mlkem768", "type",
     "x_padding_bytes",
 }
@@ -31,6 +31,7 @@ def validate_key(value, size, name):
 @dataclass(frozen=True)
 class Profile:
     label: str
+    protocol: str
     uri: str = field(repr=False)
     outbound: dict = field(repr=False)
 
@@ -49,9 +50,12 @@ class Profile:
 
 def parse_profile(value):
     uri = value.strip()
+    if len(uri) > 16_384:
+        raise ValueError("Вставьте одну VLESS-ссылку целиком.")
+    uri = re.sub(r"\A[0-9]+\.txt\s*(?=vless\\?://)", "", uri)
     if uri.startswith("vless\\://"):
         uri = "vless://" + uri[len("vless\\://"):]
-    if len(uri) > 16_384 or re.search(r"\s", uri):
+    if re.search(r"\s", uri):
         raise ValueError("Вставьте одну VLESS-ссылку целиком.")
 
     try:
@@ -77,9 +81,13 @@ def parse_profile(value):
         raise ValueError("В ссылке повторяются параметры.")
     if params.keys() - SUPPORTED_PARAMETERS:
         raise ValueError("В ссылке есть неподдерживаемые параметры.")
-    if (params.get("type"), params.get("security")) != ("xhttp", "reality"):
-        raise ValueError("Поддерживается профиль VLESS + XHTTP + REALITY.")
-    if params.get("encryption", "none") != "none" or params.get("flow"):
+    transport = params.get("type", "tcp")
+    if transport not in {"xhttp", "tcp", "raw"} or params.get("security") != "reality":
+        raise ValueError("Поддерживаются VLESS + XHTTP + REALITY и VLESS + TCP + REALITY.")
+    encryption = params.get("encryption", "none")
+    if params.get("flow") or (encryption != "none" and not re.fullmatch(
+        r"mlkem768x25519plus\.(native|xorpub|random)\.(0rtt|1rtt)\.[A-Za-z0-9_.-]+", encryption,
+    )):
         raise ValueError("Этот вариант шифрования или flow VLESS не поддерживается.")
 
     fingerprint = params.get("fp", "chrome")
@@ -105,6 +113,32 @@ def parse_profile(value):
     if params.get("spx"):
         reality["spiderX"] = params["spx"]
 
+    header = params.get("headerType") or "none"
+    stream = {"security": "reality", "realitySettings": reality}
+    if transport == "xhttp":
+        stream.update(network="xhttp", xhttpSettings=xhttp_settings(params, header))
+        transport_name = "XHTTP"
+    else:
+        stream.update(network="raw", rawSettings=tcp_settings(params, header))
+        transport_name = "TCP с HTTP-заголовком" if header == "http" else "TCP"
+    outbound = {
+        "protocol": "vless",
+        "settings": {
+            "address": address,
+            "port": port,
+            "id": identifier,
+            "encryption": encryption,
+        },
+        "streamSettings": stream,
+    }
+    label = unquote(url.fragment).strip()
+    label = "".join(character for character in label if character.isprintable())[:120]
+    return Profile(label or f"{address}:{port}", f"VLESS · {transport_name} · REALITY", uri, outbound)
+
+
+def xhttp_settings(params, header):
+    if header != "none":
+        raise ValueError("VLESS · XHTTP · REALITY не использует TCP headerType.")
     try:
         extra = json.loads(params.get("extra") or "{}")
     except ValueError:
@@ -129,22 +163,19 @@ def parse_profile(value):
         if low > high or (low == 0 and high != 0):
             raise ValueError("Неверный порядок границ заполнения XHTTP.")
         xhttp["xPaddingBytes"] = padding
+    return xhttp
 
-    outbound = {
-        "protocol": "vless",
-        "settings": {
-            "address": address,
-            "port": port,
-            "id": identifier,
-            "encryption": "none",
-        },
-        "streamSettings": {
-            "network": "xhttp",
-            "security": "reality",
-            "xhttpSettings": xhttp,
-            "realitySettings": reality,
-        },
-    }
-    label = unquote(url.fragment).strip()
-    label = "".join(character for character in label if character.isprintable())[:120]
-    return Profile(label or f"{address}:{port}", uri, outbound)
+
+def tcp_settings(params, header):
+    if any(params.get(key) for key in ("mode", "extra", "x_padding_bytes")):
+        raise ValueError("В ссылке TCP указаны параметры XHTTP.")
+    if header == "none":
+        if params.get("host") or params.get("path") not in (None, "", "/"):
+            raise ValueError("Для параметров HTTP в TCP требуется headerType=http.")
+        return {}
+    if header != "http":
+        raise ValueError("Для TCP поддерживаются headerType=none и headerType=http.")
+    request = {"path": [params.get("path") or "/"]}
+    if params.get("host"):
+        request["headers"] = {"Host": params["host"].split(",")}
+    return {"header": {"type": "http", "request": request}}

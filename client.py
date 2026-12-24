@@ -173,17 +173,19 @@ class Client:
         content = ttk.Frame(root, padding=22)
         content.grid(sticky="nsew")
         self.name = tk.StringVar(value="Добавьте подключение")
+        self.profile_protocol = tk.StringVar()
         self.status = tk.StringVar(value="Отключено.")
         ttk.Label(content, textvariable=self.name, font=("TkDefaultFont", 16, "bold"),
                   wraplength=435).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(content, textvariable=self.profile_protocol).grid(row=1, column=0, columnspan=3, sticky="w")
         ttk.Label(content, textvariable=self.status, wraplength=435, width=57).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(8, 19))
+            row=2, column=0, columnspan=3, sticky="w", pady=(8, 19))
         self.add_button = ttk.Button(content, text="Добавить", command=self.add_profile)
         self.connect_button = ttk.Button(content, text="Подключить", command=self.toggle)
         self.browser_button = ttk.Button(content, text="Открыть браузер", command=self.browser)
         for column, button in enumerate((self.add_button, self.connect_button,
                                          self.browser_button)):
-            button.grid(row=2, column=column, padx=(0, 8), sticky="w")
+            button.grid(row=3, column=column, padx=(0, 8), sticky="w")
         self.browser_button.state(["disabled"])
         self.connect_button.state(["disabled"])
         self.load_profile()
@@ -201,6 +203,7 @@ class Client:
 
     def show_profile(self):
         self.name.set(self.profile.label)
+        self.profile_protocol.set(self.profile.protocol)
         self.connect_button.state(["!disabled"])
         self.add_button.configure(text="Заменить ссылку")
 
